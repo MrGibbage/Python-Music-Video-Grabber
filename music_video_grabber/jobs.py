@@ -14,6 +14,7 @@ from .downloader import Downloader
 from .importer import import_legacy_json, import_media_directory
 from .notifications import Notifier
 from .providers import SpotifyClient, StationTrack, XmPlaylistClient, YouTubeClient, parse_played_at
+from .report import render_week_report
 from .scoring import CandidateInput, has_video_marker, score_candidate, should_auto_approve
 from .text import canonical_track_key
 
@@ -643,6 +644,17 @@ class JobProcessor:
             raise LookupError("Track not found")
         return self.db.enqueue("manual_candidate", {"track_id": track_id, "url": url})
 
+    def _next_try(self, final: bool = False) -> str:
+        """When the next scheduled countdown attempt is, for a problem message."""
+        now = self.now()
+        upcoming = None if final else weekend_for(now).next_attempt(now)
+        if upcoming is None:
+            return "That was the last replay this weekend, so this week's Top 18 was not captured."
+        return (
+            "MVG will try again after the next replay: "
+            f"{upcoming:%a %b} {upcoming.day}, {upcoming:%H:%M} ET."
+        )
+
     def _finalize_countdown_stop(self, run: dict[str, Any], outcome: str) -> None:
         """A countdown run that stopped before processing: quietly skipped when the
         weekend is already done, otherwise aborted with a Telegram message."""
@@ -655,11 +667,7 @@ class JobProcessor:
             )
         if status == "skipped":
             return
-        next_step = (
-            "That was the last replay this weekend, so this week's Top 18 was not captured."
-            if summary.get("final_attempt")
-            else "MVG will try again after the next replay."
-        )
+        next_step = self._next_try(final=bool(summary.get("final_attempt")))
         sent = self.notifier.send(
             f"{run['station']} Top 18 not confirmed",
             "\n".join(
@@ -720,14 +728,39 @@ class JobProcessor:
                ORDER BY j.id""",
             (run_id,),
         )
+        if self._run_mode(run_id) == "countdown":
+            self._report_countdown(run, summary, downloaded)
+            return
+        self._send_summary(run, status, summary, downloaded, (failed or {}).get("count", 0))
+
+    def _run_mode(self, run_id: int) -> str:
+        job = self.db.one(
+            "SELECT payload_json FROM jobs WHERE run_id=? AND kind='discover' ORDER BY id LIMIT 1",
+            (run_id,),
+        )
+        return json.loads(job["payload_json"]).get("mode", "recent") if job else "recent"
+
+    def _record_notification(self, run_id: int, sent: bool, what: str) -> None:
+        self.db.event(
+            "notification_sent" if sent else "notification_not_sent",
+            f"{what} accepted by Mailrise" if sent
+            else f"{what} was disabled or could not be accepted by Mailrise",
+            level="info" if sent else "warning",
+            run_id=run_id,
+        )
+
+    def _send_summary(
+        self, run: dict, status: str, summary: dict, downloaded: list[dict], failed: int
+    ) -> bool:
+        """The plain-text run summary on the default (Telegram) target."""
         downloaded_lines = [
             f"- {track['artist']} — {track['title']}" for track in downloaded
         ] or ["- None"]
-        notification_sent = self.notifier.send(
+        sent = self.notifier.send(
             f"{run['station']} · {summary.get('song_count', 'recent')} plays: {status}",
             "\n".join(
                 [
-                    f"Run: {run_id}",
+                    f"Run: {run['id']}",
                     f"Station: {run['station']}",
                     f"Requested recent plays: {summary.get('song_count', 'unknown')}",
                     f"Status: {status}",
@@ -735,23 +768,80 @@ class JobProcessor:
                     f"Not for me (skipped): {summary.get('not_for_me', 0)}",
                     f"Automatically approved: {summary.get('auto_approved', 0)}",
                     f"Needs review: {summary.get('needs_review', 0)}",
-                    f"Failed jobs: {(failed or {}).get('count', 0)}",
+                    f"Failed jobs: {failed}",
                     "",
                     f"Downloaded ({len(downloaded)}):",
                     *downloaded_lines,
-                    "Review: https://grabber.pelorus.org/",
+                    f"Review: {self.settings.dashboard_url}",
                 ]
             ),
         )
-        self.db.event(
-            "notification_sent" if notification_sent else "notification_not_sent",
-            "Telegram notification accepted by Mailrise"
-            if notification_sent
-            else "Notification was disabled or could not be accepted by Mailrise",
-            level="info" if notification_sent else "warning",
-            run_id=run_id,
-        )
+        self._record_notification(run["id"], sent, "Telegram notification")
+        return sent
 
+    def _failed_jobs(self, run_id: int) -> list[dict]:
+        return [
+            {**job, "label": (f"{job['artist']} — {job['title']}" if job["title"]
+                              else job["kind"].capitalize())}
+            for job in self.db.query(
+                """SELECT j.kind, j.error, t.artist, t.title FROM jobs j
+                   LEFT JOIN tracks t ON t.id=json_extract(j.payload_json, '$.track_id')
+                   WHERE j.run_id=? AND j.status='failed' ORDER BY j.id""",
+                (run_id,),
+            )
+        ]
+
+    def _report_countdown(self, run: dict, summary: dict, downloaded: list[dict]) -> None:
+        """The weekly report for a scheduled countdown run: an HTML email when the
+        week was processed, and a Telegram message for anything that went wrong,
+        saying when (or whether) MVG tries again."""
+        run_id, station = run["id"], run["station"]
+        failed_jobs = self._failed_jobs(run_id)
+        details = f"Run: {run_id}\nDetails: {self.settings.dashboard_url}"
+
+        if "song_count" not in summary:
+            # Discovery itself failed. Without a saved chart the next scheduled
+            # attempt starts over; with one, later attempts see the week as done.
+            error = next((j["error"] for j in failed_jobs if j["kind"] == "discover"), None)
+            next_step = (
+                "The Top 18 was confirmed and saved before this failed, so the remaining "
+                "attempts this weekend will skip it. Finish it from MVG."
+                if self.db.chart_for_run(run_id) else self._next_try()
+            )
+            sent = self.notifier.send(
+                f"{station} Top 18 run failed",
+                f"The weekly run stopped before processing the Top 18.\n\n"
+                f"Error: {error or 'unknown'}\n\n{next_step}\n\n{details}",
+            )
+            self._record_notification(run_id, sent, "Run failure notification")
+            return
+
+        if self.settings.report_to:
+            subject, text, html = render_week_report(
+                self.db, run, summary, downloaded, failed_jobs, self.settings.dashboard_url
+            )
+            emailed = self.notifier.send(subject, text, html=html, to=self.settings.report_to)
+            self._record_notification(run_id, emailed, "Weekly report email")
+            if not emailed:
+                sent = self.notifier.send(
+                    f"{station} weekly email not sent",
+                    f"The Top 18 was processed, but the report email could not be sent.\n\n"
+                    f"{text}",
+                )
+                self._record_notification(run_id, sent, "Email failure notification")
+        else:
+            self._send_summary(run, run["status"], summary, downloaded, len(failed_jobs))
+
+        if failed_jobs:
+            lines = [f"- {j['label']}: {j['error'] or 'failed'}" for j in failed_jobs]
+            sent = self.notifier.send(
+                f"{station} Top 18: {len(failed_jobs)} job(s) failed",
+                "This week's Top 18 was confirmed, but some jobs failed after retries:\n"
+                + "\n".join(lines)
+                + "\n\nThe week counts as done, so the remaining attempts this weekend "
+                f"won't retry these. Retry them from MVG.\n\n{details}",
+            )
+            self._record_notification(run_id, sent, "Failed-job notification")
 
 def _as_plays(tracks: list[StationTrack]) -> list[Play]:
     return [

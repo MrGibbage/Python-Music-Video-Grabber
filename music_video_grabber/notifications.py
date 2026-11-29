@@ -13,15 +13,21 @@ class Notifier:
     def __init__(self, settings: Settings):
         self.settings = settings
 
-    def send(self, subject: str, body: str) -> bool:
+    def send(
+        self, subject: str, body: str, *, html: str | None = None, to: str | None = None
+    ) -> bool:
+        """Hand one message to Mailrise. ``html`` adds an HTML alternative to the
+        plain-text body; ``to`` overrides the default (Telegram) target."""
         if not self.settings.mailrise_host:
             logger.info("Notification disabled", extra={"event": "notification_skipped"})
             return False
         message = EmailMessage()
         message["From"] = self.settings.notification_from
-        message["To"] = self.settings.notification_to
+        message["To"] = to or self.settings.notification_to
         message["Subject"] = subject
         message.set_content(body)
+        if html:
+            message.add_alternative(html, subtype="html")
         try:
             with smtplib.SMTP(
                 self.settings.mailrise_host, self.settings.mailrise_port, timeout=15

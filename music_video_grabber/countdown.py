@@ -26,6 +26,14 @@ ORIGINAL_END = time(14, 50)
 # How far back from the run time to look for the replay. Runs are scheduled
 # about 30 minutes after a replay ends, so 3 hours holds the whole replay.
 REPLAY_LOOKBACK = timedelta(hours=3)
+# When cron starts a countdown run: (days after Saturday, ET time), about 30
+# minutes after each replay ends. This mirrors /etc/cron.d/music-video-grabber
+# (homelab-ansible) and only tells the owner when the next try is, so keep the
+# two in step when the replay schedule changes.
+ATTEMPTS = (
+    (0, time(19, 30)), (1, time(4, 30)), (1, time(11, 30)),
+    (1, time(17, 30)), (1, time(23, 30)), (2, time(16, 30)),
+)
 
 
 @dataclass(frozen=True)
@@ -101,6 +109,12 @@ class Weekend:
         Saturday airing (else the airing would trivially match itself)."""
         start = max(now - REPLAY_LOOKBACK, self.original_window[1])
         return (start, now) if start < now else None
+
+    def next_attempt(self, now: datetime) -> datetime | None:
+        """The next scheduled countdown run after ``now``, or None after the last."""
+        return next(
+            (at for at in (self.at(d, clock) for d, clock in ATTEMPTS) if at > now), None
+        )
 
     def is_final_attempt(self, now: datetime) -> bool:
         """True once the Monday afternoon replay has aired: no later one to wait for."""

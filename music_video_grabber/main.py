@@ -30,7 +30,7 @@ from .logging_config import configure_logging
 from .plex import PlexReadOnlyClient
 from .plex_playlists import PlexPlaylistClient, build_playlist_plans
 from .providers import is_youtube_video_url
-from .text import canonical_track_key
+from .report import enrich_chart as _enrich_chart
 
 configure_logging()
 
@@ -323,30 +323,6 @@ async def latest_chart(
     if not chart:
         raise HTTPException(status_code=404, detail=f"No {station} chart has been captured yet")
     return _enrich_chart(db, chart)
-
-
-def _enrich_chart(db: Database, chart: dict) -> dict:
-    """Add what MVG has done with each song, and its rank the week before."""
-    previous = db.one(
-        """SELECT id, as_of FROM charts WHERE station=? AND id<>?
-           AND datetime(as_of) BETWEEN datetime(?, '-9 days') AND datetime(?, '-5 days')
-           ORDER BY as_of DESC LIMIT 1""",
-        (chart["station"], chart["id"], chart["as_of"], chart["as_of"]),
-    )
-    last_week: dict[str, int] = {}
-    if previous:
-        for row in db.query(
-            "SELECT rank, artist, title FROM chart_entries WHERE chart_id=?", (previous["id"],)
-        ):
-            last_week[canonical_track_key(row["artist"], row["title"])] = row["rank"]
-    chart["previous_chart_id"] = previous["id"] if previous else None
-    for entry in chart["entries"]:
-        key = canonical_track_key(entry["artist"], entry["title"])
-        track = db.one("SELECT id, status FROM tracks WHERE canonical_key=?", (key,))
-        entry["track_id"] = track["id"] if track else None
-        entry["track_status"] = track["status"] if track else None
-        entry["last_week_rank"] = last_week.get(key)
-    return chart
 
 
 @app.get("/api/v1/charts", dependencies=[Depends(require_scope("read"))])

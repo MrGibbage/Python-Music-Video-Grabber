@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     mailrise_port: int = 8025
     notification_to: str = "telegram@mailrise.xyz"
     notification_from: str = "music-video-grabber@pelorus.org"
+    # Mailrise target for the weekly HTML Top 18 report (an email route, unlike
+    # notification_to). Empty keeps the report on notification_to as plain text.
+    report_to: str = ""
+    dashboard_url: str = "https://grabber.pelorus.org/"
     personal_mtv_scan_url: str = "http://192.168.0.181:8000/api/scan"
 
     worker_poll_seconds: float = Field(default=2.0, ge=0.2, le=60)

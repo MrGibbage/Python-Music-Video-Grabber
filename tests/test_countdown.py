@@ -98,16 +98,18 @@ class NoYouTube:
 class RecordingNotifier:
     def __init__(self):
         self.sent = []
+        self.messages = []
 
-    def send(self, subject, body):
+    def send(self, subject, body, html=None, to=None):
         self.sent.append((subject, body))
+        self.messages.append({"subject": subject, "body": body, "html": html, "to": to})
         return True
 
 
-def run_countdown(tmp_path, original, replay, now, db=None):
+def run_countdown(tmp_path, original, replay, now, db=None, **settings):
     db = db or Database(tmp_path / "app.db")
     db.initialize()
-    proc = JobProcessor(Settings(media_dir=tmp_path, still_image_checks=0), db)
+    proc = JobProcessor(Settings(media_dir=tmp_path, still_image_checks=0, **settings), db)
     proc.xm = HistoryXm(original, replay)
     proc.spotify, proc.youtube = NoSpotify(), NoYouTube()
     proc.notifier = RecordingNotifier()
@@ -147,7 +149,7 @@ def test_unaligned_airings_abort_and_notify(tmp_path):
     assert db.one("SELECT COUNT(*) n FROM charts")["n"] == 0
     subject, body = proc.notifier.sent[0]
     assert "not confirmed" in subject
-    assert "try again after the next replay" in body
+    assert "try again after the next replay: Sun Nov 22, 04:30 ET." in body
 
 
 def test_last_attempt_says_so(tmp_path):
@@ -184,3 +186,89 @@ def test_public_archive_has_confirmed_weeks_only(tmp_path):
     assert '<span class="down">▼1</span>' in html  # A: 1 -> 2
     assert '<span class="new">NEW</span>' in html  # D
     assert html == render_top18_html(db)  # stable, so unchanged weeks never commit
+
+
+# --- weekly report and problem messages -------------------------------------
+
+
+def test_next_attempt_follows_the_cron_schedule():
+    weekend = weekend_for(sat(19, 30))
+    assert weekend.next_attempt(sat(19, 30)) == datetime(2026, 11, 22, 4, 30, tzinfo=EASTERN)
+    assert weekend.next_attempt(sat(19, 29)) == sat(19, 30)
+    monday = datetime(2026, 11, 23, 16, 30, tzinfo=EASTERN)
+    assert weekend.next_attempt(monday) is None
+
+
+def test_processed_week_is_emailed_as_html_and_nothing_goes_to_telegram(tmp_path):
+    original = airing(sat(12, 45), ["Pre"], CHART, ["Post"])
+    replay = airing(sat(17, 45), ["Other"], CHART, ["Other 2"])
+    _, proc, run = run_countdown(
+        tmp_path, original, replay, sat(19, 30), report_to="report@mailrise.xyz"
+    )
+    assert run["status"] == "needs_review"  # NoYouTube: every song needs review
+    [message] = proc.notifier.messages
+    assert message["to"] == "report@mailrise.xyz"
+    assert message["subject"].startswith("Alt Nation Top 18 · Nov 21: 0 new videos, 18 to review")
+    html = message["html"]
+    assert "Music Video Grabber" in html and "Latest run result" in html
+    assert "#1</td>" in html and "#18</td>" in html and "Needs review" in html
+    assert "Review in MVG" in html
+    assert " 1. Band — Song 01" in message["body"]
+
+
+def test_without_a_report_target_the_summary_stays_on_telegram(tmp_path):
+    original = airing(sat(12, 45), ["Pre"], CHART, ["Post"])
+    replay = airing(sat(17, 45), ["Other"], CHART, ["Other 2"])
+    _, proc, _ = run_countdown(tmp_path, original, replay, sat(19, 30))
+    [message] = proc.notifier.messages
+    assert message["to"] is None and message["html"] is None
+    assert "plays: needs_review" in message["subject"]
+
+
+class BrokenXm:
+    def history(self, station, start, end):
+        raise RuntimeError("400 Client Error: Bad Request")
+
+
+def test_failed_discovery_says_when_the_next_try_is(tmp_path):
+    db = Database(tmp_path / "app.db")
+    db.initialize()
+    proc = JobProcessor(
+        Settings(media_dir=tmp_path, still_image_checks=0, report_to="report@mailrise.xyz"), db
+    )
+    proc.xm, proc.notifier = BrokenXm(), RecordingNotifier()
+    proc.now = lambda: sat(19, 30)
+    run_id = db.create_run("altnation", mode="countdown")
+    job = db.claim_job()
+    job["attempts"] = job["max_attempts"]  # out of retries
+    try:
+        proc.process(job)
+    except RuntimeError as error:
+        db.fail_job(job, str(error))
+    proc.maybe_finalize_run(run_id)
+    [message] = proc.notifier.messages
+    assert message["subject"] == "altnation Top 18 run failed"
+    assert message["to"] is None  # Telegram, not the report email
+    assert "400 Client Error" in message["body"]
+    assert "try again after the next replay: Sun Nov 22, 04:30 ET." in message["body"]
+
+
+def test_failed_downloads_add_a_telegram_alongside_the_email(tmp_path):
+    original = airing(sat(12, 45), ["Pre"], CHART, ["Post"])
+    replay = airing(sat(17, 45), ["Other"], CHART, ["Other 2"])
+    db, proc, run = run_countdown(
+        tmp_path, original, replay, sat(19, 30), report_to="report@mailrise.xyz"
+    )
+    track = db.one("SELECT id FROM tracks WHERE title='Song 01'")
+    job_id = db.enqueue("download", {"track_id": track["id"]}, run_id=run["id"])
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET status='failed', error='HTTP Error 403' WHERE id=?", (job_id,)
+        )
+    proc.notifier = RecordingNotifier()
+    proc.maybe_finalize_run(run["id"])
+    email, telegram = proc.notifier.messages
+    assert email["to"] == "report@mailrise.xyz" and "1 failed" in email["subject"]
+    assert "Band — Song 01: HTTP Error 403" in email["html"]
+    assert telegram["to"] is None and "1 job(s) failed" in telegram["subject"]
+    assert "won't retry these" in telegram["body"]
