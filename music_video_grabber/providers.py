@@ -81,12 +81,25 @@ class XmPlaylistClient:
         else:
             items = []
             scraper = cloudscraper.create_scraper()
-            last = int(end.timestamp() * 1000)
+            last: int | None = int(end.timestamp() * 1000)
             waits = 0
             for _page in range(60):
                 response = scraper.get(
-                    f"{self.base_url}/station/{station}", params={"last": last}, timeout=30
+                    f"{self.base_url}/station/{station}",
+                    params={} if last is None else {"last": last},
+                    timeout=30,
                 )
+                if (
+                    response.status_code == 400
+                    and last is not None
+                    and not items
+                    and "current page" in response.text
+                ):
+                    # xmplaylist refuses a cursor that falls inside its newest
+                    # page; a window ending just now needs that page uncursored.
+                    # Plays after ``end`` are filtered out below.
+                    last = None
+                    continue
                 if response.status_code == 429 and waits < 2:
                     waits += 1
                     delay = min(int(response.headers.get("retry-after") or 120), 360) + 5
