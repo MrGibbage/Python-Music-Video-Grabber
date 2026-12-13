@@ -4,6 +4,12 @@ Only charts confirmed against a weekend replay (source ``xmplaylist_countdown``,
 from 2026-10-31 on) are published. Earlier charts came from a fixed-time capture
 that was wrong in 3 of the 4 weeks it could be checked against, so they stay
 private to the dashboard.
+
+Year-end countdowns (source ``xmplaylist_yearend``, e.g. the Top 36 Songs of 2026
+that replaced the weekly show on 2026-12-12) are confirmed the same way, by
+matching the Saturday airing against a replay, but saved by hand. They get their
+own section: they have no week before to compare with, and they aren't a week of
+the Top 18.
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ from .db import Database
 from .text import canonical_track_key
 
 CONFIRMED = "xmplaylist_countdown"
+YEAR_END = "xmplaylist_yearend"
 # The MVG favicon, inlined so the published page stays a single file.
 _FAVICON = quote(
     (Path(__file__).with_name("static") / "favicon.svg").read_text(encoding="utf-8").strip()
@@ -66,7 +73,8 @@ th,td {
 }
 th { color:var(--muted); font-size:.75rem; text-transform:uppercase; letter-spacing:.08em; }
 td.rank { font-weight:700; width:3.2em; }
-td:nth-child(2) { width:4.2em; white-space:nowrap; font-size:.9rem; }
+table.weekly td:nth-child(2) { width:4.2em; white-space:nowrap; font-size:.9rem; }
+.note { font-size:.9rem; padding:10px 0; border-top:1px solid var(--line); margin:0; }
 .up { color:var(--up); } .down { color:var(--down); } .flat { color:var(--muted); }
 .new {
   color:var(--new);
@@ -113,6 +121,57 @@ def confirmed_weeks(db: Database, station: str = "altnation") -> list[dict]:
     return charts
 
 
+def year_end_charts(db: Database, station: str = "altnation") -> list[dict]:
+    """Year-end countdowns newest first, with their entries."""
+    charts = db.query(
+        "SELECT * FROM charts WHERE station=? AND source=? ORDER BY as_of DESC",
+        (station, YEAR_END),
+    )
+    for chart in charts:
+        chart["entries"] = db.query(
+            "SELECT rank, artist, title FROM chart_entries WHERE chart_id=? ORDER BY rank",
+            (chart["id"],),
+        )
+    return charts
+
+
+def _year_end_title(chart: dict) -> str:
+    return f"Top {len(chart['entries'])} Songs of {_as_of(chart).year}"
+
+
+def _year_end_html(charts: list[dict]) -> str:
+    if not charts:
+        return ""
+    parts = []
+    for index, chart in enumerate(charts):
+        day = _as_of(chart)
+        rows = "".join(
+            f"<tr><td class=\"rank\">{e['rank']}</td>"
+            f"<td>{escape(e['artist'])}</td><td>{escape(e['title'])}</td></tr>"
+            for e in chart["entries"]
+        )
+        table = (
+            "<table><thead><tr><th>Rank</th><th>Artist</th><th>Song</th></tr>"
+            f"</thead><tbody>{rows}</tbody></table>"
+        )
+        title = _year_end_title(chart)
+        aired = f"Aired {day:%B} {day.day}, {day.year}, in place of that week's Top 18."
+        anchor = f"year-end-{day.year}"
+        if index == 0:
+            parts.append(
+                f'<section id="{anchor}"><h3>{title}</h3><p>{aired}</p>{table}</section>'
+            )
+        else:
+            parts.append(
+                f'<details id="{anchor}"><summary>{title}</summary><p>{aired}</p>{table}</details>'
+            )
+    return (
+        '<h2 id="year-end">Year-end countdowns</h2>'
+        "<p>Once a year Alt Nation replaces the weekly Top 18 with a longer countdown of the"
+        " year's biggest songs.</p>" + "".join(parts)
+    )
+
+
 def _as_of(chart: dict) -> datetime:
     return datetime.fromisoformat(chart["as_of"]).astimezone(EASTERN)
 
@@ -133,9 +192,19 @@ def render_top18_html(db: Database) -> str:
     """Deterministic for the same data (no "generated at" time), so the weekly
     publisher only commits when a new week is confirmed."""
     weeks = confirmed_weeks(db)
+    specials = year_end_charts(db)
+    special_days = [_as_of(c) for c in specials]
     sections = []
     for index, chart in enumerate(weeks):
         day = _as_of(chart)
+        newer = _as_of(weeks[index - 1]) if index else None
+        for special, sday in zip(specials, special_days, strict=True):
+            if sday > day and (newer is None or sday < newer):
+                sections.append(
+                    f'<p class="note">Week of {sday:%B} {sday.day}, {sday.year}: no Top 18 —'
+                    f' <a href="#year-end-{sday.year}">{_year_end_title(special)}</a>'
+                    " aired instead.</p>"
+                )
         label = f"{day:%B} {day.day}, {day.year}"
         rows = "".join(
             f"<tr><td class=\"rank\">{e['rank']}</td><td>{_move_html(e['move'])}</td>"
@@ -143,7 +212,8 @@ def render_top18_html(db: Database) -> str:
             for e in chart["entries"]
         )
         table = (
-            "<table><thead><tr><th>Rank</th><th>Move</th><th>Artist</th><th>Song</th></tr>"
+            '<table class="weekly"><thead><tr>'
+            "<th>Rank</th><th>Move</th><th>Artist</th><th>Song</th></tr>"
             f"</thead><tbody>{rows}</tbody></table>"
         )
         week_id = f"{day:%Y-%m-%d}"
@@ -155,7 +225,16 @@ def render_top18_html(db: Database) -> str:
             sections.append(
                 f'<details id="{week_id}"><summary>Week of {label}</summary>{table}</details>'
             )
-    body = "".join(sections) or "<p>No confirmed weeks yet.</p>"
+    body = ("".join(sections) or "<p>No confirmed weeks yet.</p>") + _year_end_html(specials)
+    jump = (
+        "<p>Also: "
+        + ", ".join(
+            f'<a href="#year-end-{_as_of(c).year}">{_year_end_title(c)}</a>' for c in specials
+        )
+        + ".</p>"
+        if specials
+        else ""
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -171,11 +250,13 @@ def render_top18_html(db: Database) -> str:
 <h1>Alt Nation Top 18 archive</h1>
 <p>An unofficial weekly record of the Top 18 countdown on SiriusXM's Alt Nation. Rank 1 is
 the song played last. Move compares with the week before.</p>
+{jump}
 {body}
 <footer>
 <p>Compiled from <a href="https://xmplaylist.com/">xmplaylist.com</a> airplay logs. Each
 week's list is confirmed by matching the Saturday broadcast against a weekend replay:
-both air the same 18 songs in the same order. Not affiliated with or endorsed by SiriusXM.</p>
+both air the same 18 songs in the same order. Year-end countdowns are confirmed the same
+way. Not affiliated with or endorsed by SiriusXM.</p>
 <p>{len(weeks)} confirmed week{"" if len(weeks) == 1 else "s"} since October 31, 2026.</p>
 </footer>
 </main>

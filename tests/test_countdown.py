@@ -188,6 +188,38 @@ def test_public_archive_has_confirmed_weeks_only(tmp_path):
     assert html == render_top18_html(db)  # stable, so unchanged weeks never commit
 
 
+
+def test_public_archive_lists_year_end_countdowns_in_their_own_section(tmp_path):
+    from music_video_grabber.publish import render_top18_html
+
+    db = Database(tmp_path / "app.db")
+    db.initialize()
+
+    def chart(as_of, source, titles):
+        run_id = db.create_run("altnation")
+        db.save_chart(
+            run_id=run_id, station="altnation", source=source, as_of=as_of,
+            entries=[{"rank": i, "source_track_id": "", "title": t, "artist": "Band",
+                      "played_at": as_of} for i, t in enumerate(titles, 1)],
+        )
+
+    chart("2026-11-28T19:05:00+00:00", "xmplaylist_countdown", ["A", "B"])
+    chart("2026-12-05T19:05:00+00:00", "xmplaylist_countdown", ["B", "A"])
+    chart("2026-12-12T20:18:00+00:00", "xmplaylist_yearend", ["Song Of The Year", "B", "A"])
+    html = render_top18_html(db)
+
+    assert '<h2 id="year-end">Year-end countdowns</h2>' in html
+    assert '<section id="year-end-2026"><h3>Top 3 Songs of 2026</h3>' in html
+    assert html.count('href="#year-end-2026"') == 2  # intro link + note in the weekly list
+    assert "Week of December 12, 2026: no Top 18" in html
+    assert "Week of December 12, 2026</h2>" not in html  # not rendered as a week
+    # The weekly list stays first and its Move ignores the special.
+    assert html.index("Week of December 5, 2026") < html.index('id="year-end"')
+    assert html.count('<span class="up">▲1</span>') == 1  # B: 2 -> 1 on 12-05 only
+    year_end = html[html.index('id="year-end"'):]
+    assert "<th>Move</th>" not in year_end
+    assert html == render_top18_html(db)
+
 # --- weekly report and problem messages -------------------------------------
 
 
