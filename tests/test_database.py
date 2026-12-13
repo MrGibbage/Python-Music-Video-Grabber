@@ -62,3 +62,31 @@ def test_chart_snapshot_preserves_rank_and_as_of_date(tmp_path):
     assert chart["as_of"] == "2026-08-03T03:00:00+00:00"
     assert [entry["rank"] for entry in chart["entries"]] == [1, 2]
     assert chart["entries"][0]["title"] == "Song One"
+
+
+def test_last_week_rank_ignores_charts_from_another_source(tmp_path):
+    """A year-end special between two weekly charts must not become the weekly Move baseline."""
+    from music_video_grabber.report import enrich_chart
+
+    db = Database(tmp_path / "app.db")
+    db.initialize()
+
+    def save(source, as_of, songs):
+        run_id = db.create_run("altnation")
+        chart_id = db.save_chart(
+            run_id=run_id, station="altnation", source=source, as_of=as_of,
+            entries=[{"rank": i + 1, "artist": a, "title": t} for i, (a, t) in enumerate(songs)],
+        )
+        return db.one("SELECT * FROM charts WHERE id=?", (chart_id,)) | {
+            "entries": db.query(
+                "SELECT * FROM chart_entries WHERE chart_id=? ORDER BY rank", (chart_id,)
+            )
+        }
+
+    save("xmplaylist_yearend", "2026-12-12T20:18:00+00:00", [("Other", "Song"), ("Band", "Hit")])
+    weekly = save("xmplaylist_countdown", "2026-12-19T19:05:00+00:00", [("Band", "Hit")])
+
+    enriched = enrich_chart(db, weekly)
+
+    assert enriched["previous_chart_id"] is None
+    assert enriched["entries"][0]["last_week_rank"] is None

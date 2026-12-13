@@ -45,12 +45,16 @@ PILL = {
 
 
 def enrich_chart(db: Database, chart: dict) -> dict:
-    """Add what MVG has done with each song, and its rank the week before."""
+    """Add what MVG has done with each song, and its rank the week before.
+
+    "The week before" is a chart from the same source, so a one-off special
+    (e.g. the year-end Top 36, source ``xmplaylist_yearend``) never becomes the
+    weekly countdown's comparison point, and vice versa."""
     previous = db.one(
-        """SELECT id, as_of FROM charts WHERE station=? AND id<>?
+        """SELECT id, as_of FROM charts WHERE station=? AND source=? AND id<>?
            AND datetime(as_of) BETWEEN datetime(?, '-9 days') AND datetime(?, '-5 days')
            ORDER BY as_of DESC LIMIT 1""",
-        (chart["station"], chart["id"], chart["as_of"], chart["as_of"]),
+        (chart["station"], chart["source"], chart["id"], chart["as_of"], chart["as_of"]),
     )
     last_week: dict[str, int] = {}
     if previous:
