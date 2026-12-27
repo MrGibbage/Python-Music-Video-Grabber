@@ -8,7 +8,18 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .config import Settings
-from .countdown import COUNTDOWN_SIZE, EASTERN, Play, find_countdown, weekend_for
+from .countdown import (
+    COUNTDOWN_SIZE,
+    EASTERN,
+    SESSIONS_SOURCE,
+    SPECIAL_SOURCES,
+    WEEKLY_SOURCE,
+    Play,
+    find_countdown,
+    is_sessions_show,
+    session_song,
+    weekend_for,
+)
 from .db import Database, utcnow
 from .downloader import Downloader
 from .importer import import_legacy_json, import_media_directory
@@ -76,6 +87,7 @@ class JobProcessor:
             )
         chart = self.db.chart_for_run(run_id)
         if chart:
+            source = chart["source"]
             tracks = [
                 StationTrack(
                     source_track_id=entry["source_track_id"] or "",
@@ -92,7 +104,10 @@ class JobProcessor:
                 if found is None:
                     return  # aborted or already done; maybe_finalize_run reports it
                 tracks, countdown_info = found
-                source = "xmplaylist_countdown"
+                source = (
+                    SESSIONS_SOURCE if is_sessions_show(t.title for t in tracks)
+                    else WEEKLY_SOURCE
+                )
                 song_count = len(tracks)
             else:
                 tracks = self.xm.latest(station, song_count)
@@ -119,6 +134,19 @@ class JobProcessor:
                     for rank, track in enumerate(tracks, start=1)
                 ],
             )
+        if source in SPECIAL_SOURCES:
+            # Sessions have no music videos: keep the list, search for nothing.
+            with self.db.connect() as conn:
+                conn.execute(
+                    "UPDATE runs SET status='processing', summary_json=? WHERE id=?",
+                    (json.dumps({"song_count": len(tracks), "special": source}), run_id),
+                )
+            self.db.event(
+                "special_saved",
+                f"Saved a {len(tracks)}-song special ({source}); no video search",
+                run_id=run_id,
+            )
+            return
         counters: Counter[str] = Counter()
         track_lists: dict[str, list[str]] = {
             "already_owned_tracks": [],
@@ -237,14 +265,15 @@ class JobProcessor:
         now = self.now()
         weekend = weekend_for(now)
         done = self.db.one(
-            """SELECT id FROM charts WHERE station=? AND source='xmplaylist_countdown'
+            """SELECT id FROM charts WHERE station=? AND source IN (?, ?, ?)
                AND as_of >= ?""",
-            (station, weekend.starts.astimezone(UTC).isoformat()),
+            (station, WEEKLY_SOURCE, *SPECIAL_SOURCES,
+             weekend.starts.astimezone(UTC).isoformat()),
         )
         if done:
             self._end_countdown(
                 run_id, "already_confirmed",
-                f"This weekend's Top 18 is already confirmed (chart {done['id']}).",
+                f"This weekend's countdown is already confirmed (chart {done['id']}).",
             )
             return None
         original_window = weekend.original_window
@@ -321,13 +350,21 @@ class JobProcessor:
         now = utcnow()
         with self.db.connect() as conn:
             row = conn.execute("SELECT id FROM tracks WHERE canonical_key=?", (key,)).fetchone()
+            # xmplaylist can give another version of a song (a studio session, say)
+            # the original's ID. The track that already has the ID keeps it.
+            source_id = station_track.source_track_id or None
+            if source_id and conn.execute(
+                "SELECT 1 FROM tracks WHERE station=? AND source_track_id=? AND canonical_key<>?",
+                (station, source_id, key),
+            ).fetchone():
+                source_id = None
             if row:
                 conn.execute(
-                    """UPDATE tracks SET station=?, source_track_id=?, played_at=?,
-                       status='matching', updated_at=? WHERE id=?""",
+                    """UPDATE tracks SET station=?, source_track_id=COALESCE(?, source_track_id),
+                       played_at=?, status='matching', updated_at=? WHERE id=?""",
                     (
                         station,
-                        station_track.source_track_id,
+                        source_id,
                         parse_played_at(station_track.played_at),
                         now,
                         row["id"],
@@ -341,7 +378,7 @@ class JobProcessor:
                    ) VALUES (?, ?, ?, ?, ?, ?, 'matching', ?, ?)""",
                 (
                     station,
-                    station_track.source_track_id,
+                    source_id,
                     key,
                     station_track.title,
                     station_track.artist,
@@ -816,6 +853,10 @@ class JobProcessor:
             self._record_notification(run_id, sent, "Run failure notification")
             return
 
+        if summary.get("special"):
+            self._report_special(run, details)
+            return
+
         if self.settings.report_to:
             subject, text, html = render_week_report(
                 self.db, run, summary, downloaded, failed_jobs, self.settings.dashboard_url
@@ -842,6 +883,22 @@ class JobProcessor:
                 f"won't retry these. Retry them from MVG.\n\n{details}",
             )
             self._record_notification(run_id, sent, "Failed-job notification")
+
+    def _report_special(self, run: dict, details: str) -> None:
+        """Say that a special aired instead of the Top 18, with its list."""
+        chart = self.db.chart_for_run(run["id"])
+        songs = [
+            f"{e['rank']:>2}. {e['artist']} — {session_song(e['title'])}" for e in chart["entries"]
+        ]
+        sent = self.notifier.send(
+            f"{run['station']}: studio sessions special instead of the Top 18",
+            f"Alt Nation aired {len(songs)} studio sessions in the Top 18's slot this weekend. "
+            "The list is saved as a special and no videos were searched for.\n\n"
+            + "\n".join(songs) + f"\n\n{details}",
+            to=self.settings.report_to or None,
+        )
+        self._record_notification(run["id"], sent, "Special show notification")
+
 
 def _as_plays(tracks: list[StationTrack]) -> list[Play]:
     return [

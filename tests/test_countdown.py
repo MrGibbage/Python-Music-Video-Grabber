@@ -304,3 +304,74 @@ def test_failed_downloads_add_a_telegram_alongside_the_email(tmp_path):
     assert "Band — Song 01: HTTP Error 403" in email["html"]
     assert telegram["to"] is None and "1 job(s) failed" in telegram["subject"]
     assert "won't retry these" in telegram["body"]
+
+
+# --- the studio sessions special ---------------------------------------------
+
+
+def test_sessions_special_is_saved_without_a_video_search(tmp_path):
+    sessions = [f"{title} EXCLUSIVE" for title in CHART]
+    sessions[8] += " (cover)"
+    original = airing(sat(12, 45), ["Pre"], sessions, ["Post"])
+    replay = airing(sat(17, 45), ["Other"], sessions, ["Other 2"])
+    db, proc, run = run_countdown(
+        tmp_path, original, replay, sat(19, 30), report_to="report@mailrise.xyz"
+    )
+    assert run["status"] == "succeeded"
+    assert db.one("SELECT source FROM charts")["source"] == "xmplaylist_sessions"
+    assert db.one("SELECT COUNT(*) n FROM tracks")["n"] == 0
+    [message] = proc.notifier.messages
+    assert message["to"] == "report@mailrise.xyz"
+    assert "studio sessions special" in message["subject"]
+    assert " 1. Band — Song 01\n" in message["body"]
+
+    # The special counts as this weekend's show, so later attempts skip it.
+    _, proc2, run2 = run_countdown(tmp_path, original, replay, sat(23, 30), db=db)
+    assert run2["status"] == "skipped" and proc2.notifier.sent == []
+
+
+def test_a_single_session_in_a_regular_top_18_changes_nothing(tmp_path):
+    chart = [*CHART[:-1], "Song 01 EXCLUSIVE"]
+    original = airing(sat(12, 45), ["Pre"], chart, ["Post"])
+    replay = airing(sat(17, 45), ["Other"], chart, ["Other 2"])
+    db, _, _ = run_countdown(tmp_path, original, replay, sat(19, 30))
+    assert db.one("SELECT source FROM charts")["source"] == "xmplaylist_countdown"
+    assert db.one("SELECT COUNT(*) n FROM tracks")["n"] == 18
+
+
+def test_a_version_sharing_the_originals_id_gets_its_own_track(tmp_path):
+    db = Database(tmp_path / "app.db")
+    db.initialize()
+    proc = JobProcessor(Settings(media_dir=tmp_path), db)
+    played = "2026-12-26T19:06:43+00:00"
+    original = proc._upsert_track("altnation", StationTrack("ID-1", "Song", "Band", played))
+    session = StationTrack("ID-1", "Song EXCLUSIVE", "Band", played)
+    version = proc._upsert_track("altnation", session)
+    assert version != original
+    assert proc._upsert_track("altnation", session) == version  # and again on a later run
+    ids = {t["id"]: t["source_track_id"] for t in db.query("SELECT * FROM tracks")}
+    assert ids == {original: "ID-1", version: None}
+
+
+def test_public_archive_names_the_sessions_special(tmp_path):
+    from music_video_grabber.publish import render_top18_html
+
+    db = Database(tmp_path / "app.db")
+    db.initialize()
+    for as_of, source, title in (
+        ("2026-12-05T19:05:00+00:00", "xmplaylist_countdown", "A"),
+        ("2026-12-12T20:18:00+00:00", "xmplaylist_yearend", "B"),
+        ("2026-12-26T19:06:00+00:00", "xmplaylist_sessions", "C EXCLUSIVE (cover)"),
+    ):
+        db.save_chart(
+            run_id=db.create_run("altnation"), station="altnation", source=source, as_of=as_of,
+            entries=[{"rank": 1, "source_track_id": "", "title": title, "artist": "Band",
+                      "played_at": as_of}],
+        )
+    html = render_top18_html(db)
+    assert '<section id="sessions-2026"><h3>Top 1 Sessions of 2026</h3>' in html
+    assert '<details id="year-end-2026"><summary>Top 1 Songs of 2026</summary>' in html
+    assert html.count('href="#sessions-2026"') == 2
+    assert "Week of December 26, 2026: no Top 18" in html
+    assert "<td>C (cover)</td>" in html and "EXCLUSIVE" not in html
+    assert "1 confirmed week since" in html

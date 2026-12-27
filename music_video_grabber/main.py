@@ -31,6 +31,7 @@ from .plex import PlexReadOnlyClient
 from .plex_playlists import PlexPlaylistClient, build_playlist_plans
 from .providers import is_youtube_video_url
 from .report import enrich_chart as _enrich_chart
+from .text import canonical_track_key
 
 configure_logging()
 
@@ -296,12 +297,12 @@ async def get_run(run_id: int, db: Database = Depends(get_db)):
     if chart and review_labels:
         for entry in chart["entries"]:
             label = f"{entry['artist']} — {entry['title']}"
-            if label not in review_labels or not entry["source_track_id"]:
+            if label not in review_labels:
                 continue
             track = db.one(
                 """SELECT id, artist, title, status, media_path, updated_at FROM tracks
-                   WHERE station=? AND source_track_id=?""",
-                (chart["station"], entry["source_track_id"]),
+                   WHERE canonical_key=?""",
+                (canonical_track_key(entry["artist"], entry["title"]),),
             )
             if track:
                 row["review_resolution"].append(track)

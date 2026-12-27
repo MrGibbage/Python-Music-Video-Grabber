@@ -15,6 +15,7 @@ from xml.etree import ElementTree
 
 import httpx
 
+from .countdown import SPECIAL_SOURCES
 from .db import Database
 from .importer import parse_media_filename
 from .text import canonical_track_key
@@ -95,9 +96,10 @@ def build_playlist_plans(
            FROM chart_entries ce
            JOIN charts c ON c.id=ce.chart_id
            LEFT JOIN tracks t ON t.station=c.station AND t.source_track_id=ce.source_track_id
-           WHERE c.station='altnation'
+           WHERE c.station='altnation' AND c.source NOT IN (?, ?)
            ORDER BY c.as_of DESC, c.id DESC, ce.rank ASC
-           LIMIT 18"""
+           LIMIT 18""",
+        SPECIAL_SOURCES,
     )
     top_keys: list[str] = []
     unresolved: list[dict[str, Any]] = []

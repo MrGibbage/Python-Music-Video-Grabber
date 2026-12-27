@@ -5,11 +5,11 @@ from 2026-10-31 on) are published. Earlier charts came from a fixed-time capture
 that was wrong in 3 of the 4 weeks it could be checked against, so they stay
 private to the dashboard.
 
-Year-end countdowns (source ``xmplaylist_yearend``, e.g. the Top 36 Songs of 2026
-that replaced the weekly show on 2026-12-12) are confirmed the same way, by
-matching the Saturday airing against a replay, but saved by hand. They get their
-own section: they have no week before to compare with, and they aren't a week of
-the Top 18.
+Year-end specials (the Top 36 Songs of 2026 on 2026-12-12, source
+``xmplaylist_yearend``, and the Top 18 Sessions of 2026 on 2026-12-26, source
+``xmplaylist_sessions``) are confirmed the same way, by matching the Saturday
+airing against a replay. They get their own section: they have no week before to
+compare with, and they aren't a week of the Top 18.
 """
 
 from __future__ import annotations
@@ -19,12 +19,10 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
-from .countdown import EASTERN
+from .countdown import EASTERN, SESSIONS_SOURCE, SPECIAL_SOURCES, WEEKLY_SOURCE, session_song
 from .db import Database
 from .text import canonical_track_key
 
-CONFIRMED = "xmplaylist_countdown"
-YEAR_END = "xmplaylist_yearend"
 # The MVG favicon, inlined so the published page stays a single file.
 _FAVICON = quote(
     (Path(__file__).with_name("static") / "favicon.svg").read_text(encoding="utf-8").strip()
@@ -95,7 +93,7 @@ def confirmed_weeks(db: Database, station: str = "altnation") -> list[dict]:
     confirmed chart of the week before (None when there isn't one)."""
     charts = db.query(
         "SELECT * FROM charts WHERE station=? AND source=? ORDER BY as_of DESC",
-        (station, CONFIRMED),
+        (station, WEEKLY_SOURCE),
     )
     for chart in charts:
         chart["entries"] = db.query(
@@ -122,21 +120,30 @@ def confirmed_weeks(db: Database, station: str = "altnation") -> list[dict]:
 
 
 def year_end_charts(db: Database, station: str = "altnation") -> list[dict]:
-    """Year-end countdowns newest first, with their entries."""
+    """Year-end specials newest first, with their entries."""
     charts = db.query(
-        "SELECT * FROM charts WHERE station=? AND source=? ORDER BY as_of DESC",
-        (station, YEAR_END),
+        "SELECT * FROM charts WHERE station=? AND source IN (?, ?) ORDER BY as_of DESC",
+        (station, *SPECIAL_SOURCES),
     )
     for chart in charts:
         chart["entries"] = db.query(
             "SELECT rank, artist, title FROM chart_entries WHERE chart_id=? ORDER BY rank",
             (chart["id"],),
         )
+        if chart["source"] == SESSIONS_SOURCE:
+            for entry in chart["entries"]:
+                entry["title"] = session_song(entry["title"])
     return charts
 
 
 def _year_end_title(chart: dict) -> str:
-    return f"Top {len(chart['entries'])} Songs of {_as_of(chart).year}"
+    what = "Sessions" if chart["source"] == SESSIONS_SOURCE else "Songs"
+    return f"Top {len(chart['entries'])} {what} of {_as_of(chart).year}"
+
+
+def _year_end_anchor(chart: dict) -> str:
+    prefix = "sessions" if chart["source"] == SESSIONS_SOURCE else "year-end"
+    return f"{prefix}-{_as_of(chart).year}"
 
 
 def _year_end_html(charts: list[dict]) -> str:
@@ -156,7 +163,7 @@ def _year_end_html(charts: list[dict]) -> str:
         )
         title = _year_end_title(chart)
         aired = f"Aired {day:%B} {day.day}, {day.year}, in place of that week's Top 18."
-        anchor = f"year-end-{day.year}"
+        anchor = _year_end_anchor(chart)
         if index == 0:
             parts.append(
                 f'<section id="{anchor}"><h3>{title}</h3><p>{aired}</p>{table}</section>'
@@ -167,8 +174,8 @@ def _year_end_html(charts: list[dict]) -> str:
             )
     return (
         '<h2 id="year-end">Year-end countdowns</h2>'
-        "<p>Once a year Alt Nation replaces the weekly Top 18 with a longer countdown of the"
-        " year's biggest songs.</p>" + "".join(parts)
+        "<p>In December Alt Nation replaces some weekly Top 18 shows with countdowns of the"
+        " year's biggest songs and best studio sessions.</p>" + "".join(parts)
     )
 
 
@@ -202,7 +209,7 @@ def render_top18_html(db: Database) -> str:
             if sday > day and (newer is None or sday < newer):
                 sections.append(
                     f'<p class="note">Week of {sday:%B} {sday.day}, {sday.year}: no Top 18 —'
-                    f' <a href="#year-end-{sday.year}">{_year_end_title(special)}</a>'
+                    f' <a href="#{_year_end_anchor(special)}">{_year_end_title(special)}</a>'
                     " aired instead.</p>"
                 )
         label = f"{day:%B} {day.day}, {day.year}"
@@ -229,7 +236,7 @@ def render_top18_html(db: Database) -> str:
     jump = (
         "<p>Also: "
         + ", ".join(
-            f'<a href="#year-end-{_as_of(c).year}">{_year_end_title(c)}</a>' for c in specials
+            f'<a href="#{_year_end_anchor(c)}">{_year_end_title(c)}</a>' for c in specials
         )
         + ".</p>"
         if specials

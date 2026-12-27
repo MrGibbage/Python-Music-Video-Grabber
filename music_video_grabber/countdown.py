@@ -11,6 +11,8 @@ a gap in xmplaylist's data), the caller aborts and tries the next replay.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -19,6 +21,18 @@ from .text import canonical_track_key
 
 EASTERN = ZoneInfo("America/New_York")
 COUNTDOWN_SIZE = 18
+
+# Chart sources. All three are confirmed by matching the Saturday airing against
+# a replay; only WEEKLY is the regular Top 18. A special replaces that weekend's
+# show, so it counts as the weekend being done, but is never a week to compare
+# with, search videos for, or build the "latest Top 18" playlist from.
+WEEKLY_SOURCE = "xmplaylist_countdown"
+YEAR_END_SOURCE = "xmplaylist_yearend"  # Top 36 Songs of 2026; saved by hand
+SESSIONS_SOURCE = "xmplaylist_sessions"  # Top 18 Sessions of 2026
+SPECIAL_SOURCES = (YEAR_END_SOURCE, SESSIONS_SOURCE)
+
+# SiriusXM studio sessions are logged as "Song EXCLUSIVE" or "Song EXCLUSIVE (cover)".
+_SESSION_TAG = re.compile(r"\s*\bEXCLUSIVE\b")
 # The Saturday airing: the countdown has started 12:58-13:01 and ended
 # 14:01-14:08 ET in every week checked, so this window holds it with margin.
 ORIGINAL_START = time(12, 30)
@@ -34,6 +48,18 @@ ATTEMPTS = (
     (0, time(19, 30)), (1, time(4, 30)), (1, time(11, 30)),
     (1, time(17, 30)), (1, time(23, 30)), (2, time(16, 30)),
 )
+
+
+def is_sessions_show(titles: Iterable[str]) -> bool:
+    """True when most titles are studio sessions. One or two could turn up in a
+    regular Top 18; a whole list of them is the year-end sessions special."""
+    tagged = [bool(_SESSION_TAG.search(title)) for title in titles]
+    return sum(tagged) * 2 > len(tagged)
+
+
+def session_song(title: str) -> str:
+    """The title without xmplaylist's session tag, for display."""
+    return _SESSION_TAG.sub("", title).strip()
 
 
 @dataclass(frozen=True)
